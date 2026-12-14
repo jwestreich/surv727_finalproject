@@ -1,0 +1,380 @@
+---
+title: "Google Your Senator"
+author: "Jay Westreich"
+date: "2026-12-14"
+output: pdf_document
+---
+
+# Introduction 
+
+Forecasting election results typically relies either on opinion polling or election fundamentals, such as the state of the economy, incumbency, and candidate quality. However, there may be another method or source of data that can give us insight into the outcome of elections.
+
+When people are interested in a candidate, they are likely to try to learn more about them and then go vote for them. Because most Americans use Google as their search engine and Google gives free access to the aggregated interest of search terms, Google Trends data may be able to improve our predictions of elections.
+
+The research question being asked now is: Can online search interest in Senate candidates predict the outcomes of 2026 Senate midterm elections?
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+```{r}
+library(tidyverse)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(janitor)
+library(gtrendsR)
+library(rvest)
+library(tidycensus)
+options(modelsummary_factory_default = "kableExtra")
+library(modelsummary)
+```
+
+# Methods
+
+## Data Sources
+
+1) A table of the United States 2026 Senate elections scraped from Wikipedia. For each state with a 2026 Senate election, the table included the name of the state, the name of the candidates running in each party, the percent of the vote each candidate received in the election, which party was the incumbent party, and which candidate was the incumbent senator (if applicable).
+
+2) Google Trends data. For each state, the daily Google Trends level of interest for each candidate in the state they were running on each day in the month leading up to the election was queried. Each query returned a daily relative-interest index from 0 to 100. The average and maximum value for each candidate were taken over the time period of analysis.
+
+3) A table with the 2024 presidential election results by state was scraped from Wikipedia.
+
+4) Census data with demographics of the residents of each state. The R package tidycensus allowed for easy querying of state-level census data. This was used to collect the percent of each state\'s population living in poverty, over 65-years-old, and have a bachelor\'s degree.
+
+## Data Preparation
+
+All data sources were cleaned and joined in R with the tidyverse. Different datasets were joined at the state level. States that did not have Senate elections in 2026 were excluded from the analysis.
+
+The data was pivoted from wide to long. This made each unit of observation a Senate candidate, instead of a state with two candidates. While data about the candidates and their election outcomes were different for the candidates in the same state, data about the 2024 presidential election results and state demographic data was the same for candidates from the same state. This allowed for more observations in the dataset used for the analysis.
+
+## Statistical Analysis
+
+I began with an associative analysis between the average interest candidates received in the month leading up to the election and the share of the votes they received in their election. This could suggest or start to rule out if online interest in Senate candidates can be used to predict the outcome of an election.
+
+I then performed a series of regressions to see if online interest in candidates is a significant predictor in the outcome of the elections. Throughout these regressions, different control variables were used to ensure that more of the variation was being captured and spurious relationships could more easily be ruled out.
+
+Finally, a principal component analysis (PCA) was conducted to look for principal components by blending the original variables together. These principal components capture as much variation as possible and are uncorrelated with each other. Components were kept or dropped based on a scree plot and the cumulative proportion of variance explained in the original predictors. Components beyond the fourth explained little additional variance in the predictors and were dropped. Further examination showed which components kept were most influenced by online interest. The results of this analysis were used to attempt a prediction of election outcomes, and these were compared with the actual results of the elections to evaluate how useful the analysis is.
+
+```{r}
+senate_races<-read_html("https://en.wikipedia.org/wiki/2026_United_States_Senate_elections") %>%
+  html_elements(xpath = "//table[contains(@class, 'wikitable')][preceding::h2[1][@id='Race_summary']]") %>%
+  html_table(fill = TRUE) %>%
+  .[[2]]%>%
+  setNames(as.character(.[1, ])) %>%
+  slice(-(1:1))%>%
+  clean_names()%>%
+  separate(candidates_60, into = c("candidate_1", "candidate_2", "candidate_3", "candidate_4", "candidate_5"), sep = "▌", fill = "right")%>%
+  mutate(candidate_2=str_replace(candidate_2,"Y ",""))%>%
+  mutate(candidate_3=str_replace(candidate_3,"Others",""))%>%
+  mutate(candidate_rep = str_trim(case_when(
+    str_detect(candidate_2, "\\(Republican\\)") ~ candidate_2,
+    str_detect(candidate_3, "\\(Republican\\)") ~ candidate_3,
+    TRUE ~ NA_character_
+  )))%>%
+  mutate(candidate_dem = str_trim(case_when(
+    !str_detect(candidate_2, "\\(Republican\\)") ~ candidate_2,
+    !str_detect(candidate_3, "\\(Republican\\)") ~ candidate_3,
+    TRUE ~ NA_character_
+  )))%>%
+  mutate(
+    state_abbr = state.abb[match(str_to_title(str_trim(state)), state.name)],
+    candidate_name_rep = str_trim(str_extract(candidate_rep, "^.*?(?=\\s*\\(Republican\\))")),
+    candidate_vote_rep = parse_number(str_sub(candidate_rep, -5, -1)),
+    candidate_name_dem = str_trim(str_extract(candidate_dem, "^.*?(?=\\s*\\()")),
+    candidate_vote_dem = parse_number(str_sub(candidate_dem, -5, -1)),
+    incumbent_party_rep=ifelse(party=="Republican",1,0),
+    incumbent_party_dem=ifelse(party!="Republican",1,0),
+    senator=ifelse(senator=="Dan Sullivan","Dan S. Sullivan",senator),
+    incumbent_candidate_rep=ifelse(senator==candidate_name_rep,1,0),
+    incumbent_candidate_dem=ifelse(senator==candidate_name_dem,1,0)
+  )%>%
+  select(state,state_abbr,candidate_name_rep,candidate_name_dem,candidate_vote_rep,candidate_vote_dem,incumbent_party_rep,incumbent_party_dem,incumbent_candidate_rep,incumbent_candidate_dem)
+```
+
+```{r}
+if (file.exists("C:/Users/jwest/Documents/APAN/SURV727/google_trends_data.csv")) {
+  google_trends <- read.csv("C:/Users/jwest/Documents/APAN/SURV727/google_trends_data.csv")
+} else {
+google_trends <- tibble(
+    state_abbr = character(),
+    candidate_name = character(),
+    interest_avg = numeric(),
+    interest_max = numeric()
+  )
+
+for (i in seq_len(nrow(senate_races))) {
+  res <- tryCatch({
+    as.data.frame(gtrends(
+      keyword = c(senate_races$candidate_name_rep[i], senate_races$candidate_name_dem[i]),
+      geo = paste0("US-", senate_races$state_abbr[i]),
+      time = "2026-10-03 2026-11-02",
+      onlyInterest = TRUE
+    )) %>%
+      mutate(state_abbr = str_remove(interest_over_time.geo, "US-")) %>%
+      rename(candidate_name = interest_over_time.keyword) %>%
+      group_by(state_abbr, candidate_name) %>%
+      summarise(interest_avg = mean(interest_over_time.hits, na.rm = TRUE),
+                interest_max = max(interest_over_time.hits, na.rm = TRUE),
+                .groups = "drop")
+  }, error = function(e) NULL)
+
+  if (!is.null(res) && nrow(res) > 0) {
+    google_trends <- bind_rows(google_trends, res)
+  }
+
+  Sys.sleep(1)
+}
+}
+
+```
+
+```{r}
+pres_2024_results<-read_html("https://en.wikipedia.org/wiki/2024_United_States_presidential_election") %>%
+  html_elements(xpath = "//table[contains(@class, 'wikitable')][preceding::*[self::h2 or self::h3][1][@id='Results_by_state']]") %>%
+  html_table(fill = TRUE) %>%
+  .[[2]]%>%
+  clean_names()%>%
+  rename(state=1)%>%
+  mutate(state = str_trim(str_remove_all(state,"\\[[^\\]]*\\]| †")))%>%
+  mutate(pres_2024_vote_rep=as.numeric(str_remove(trump_vance_republican_2,"%")),
+         pres_2024_vote_dem=as.numeric(str_remove(harris_walz_democratic_2,"%")))%>%
+  filter(!is.na(pres_2024_vote_rep))%>%
+  filter(state!="Total")%>%
+  filter(!str_detect(state,"Tooltip"))%>%
+  select(state,pres_2024_vote_rep,pres_2024_vote_dem)
+```
+
+```{r}
+acs_vars <- c(
+  pov_total = "B17001_001",
+  pov_below = "B17001_002",
+  pop_total = "B01001_001",
+  m_65_66 = "B01001_020",
+  m_67_69 = "B01001_021",
+  m_70_74 = "B01001_022",
+  m_75_79 = "B01001_023",
+  m_80_84 = "B01001_024",
+  m_85_up = "B01001_025",
+  f_65_66 = "B01001_044",
+  f_67_69 = "B01001_045",
+  f_70_74 = "B01001_046",
+  f_75_79 = "B01001_047",
+  f_80_84 = "B01001_048",
+  f_85_up = "B01001_049",
+  edu_total = "B15003_001",
+  edu_bach = "B15003_022",
+  edu_mast = "B15003_023",
+  edu_prof = "B15003_024",
+  edu_doct = "B15003_025"
+)
+
+socioecon <- get_acs(
+  geography = "state",
+  variables = acs_vars,
+  year = 2022,
+  survey = "acs5",
+  output = "wide"
+) %>%
+  mutate(
+    pop_65_plus = m_65_66E + m_67_69E + m_70_74E + m_75_79E + m_80_84E + m_85_upE +
+      f_65_66E + f_67_69E + f_70_74E + f_75_79E + f_80_84E + f_85_upE,
+    pct_poverty = 100 * pov_belowE / pov_totalE,
+    pct_over_65 = 100 * pop_65_plus / pop_totalE,
+    pct_bachelors_plus = 100 * (edu_bachE + edu_mastE + edu_profE + edu_doctE) / edu_totalE
+  ) %>%
+  select(state = NAME, pct_poverty, pct_over_65, pct_bachelors_plus) 
+```
+
+```{r}
+merged_data<-senate_races%>%
+  left_join(google_trends,by=c("state_abbr","candidate_name_rep"="candidate_name"))%>%
+  rename(interest_avg_rep=interest_avg, interest_max_rep=interest_max)%>%
+  left_join(google_trends,by=c("state_abbr","candidate_name_dem"="candidate_name"))%>%
+  rename(interest_avg_dem=interest_avg, interest_max_dem=interest_max)%>%
+  left_join(pres_2024_results,by=c("state"))%>%
+  left_join(socioecon,by=c("state"))
+
+merged_data_long <- merged_data %>%
+  pivot_longer(
+    cols = matches("_(rep|dem)$"),
+    names_to = c(".value", "party"),
+    names_pattern = "(.*)_(rep|dem)$"
+  )%>%
+  mutate(party=ifelse(party=="dem","Democrat","Republican"))
+
+# summary(merged_data_long$interest_avg)
+```
+
+# Results
+
+The associative analysis shows that candidates who receive more average Google search interest in the month leading up to the election tend to receive a higher share of votes in the election. The line of best fit, with standard errors around the line, show a small but clear increase in vote share as online interest increases. However, there are clearly other factors that explain variation in vote share. There are several candidates who received a low online interest and won their election, and candidates who received a lot of online interest and lost their election. The Pearson correlation coefficient is 0.22, which is fairly weak.
+
+```{r}
+ggplot(data=merged_data_long, aes(x = interest_avg, y = candidate_vote, color = party)) +
+  geom_point() +
+  geom_smooth(aes(linetype = "Best Fit"), color = "black", fill = "gray50", method = "lm", se = TRUE, level = 0.95, alpha = 0.15) +
+  scale_color_manual(values = c("Democrat" = "blue", "Republican" = "red")) +
+  labs(title = "Senate Candidate Vote Share\nby Average Google Interest", x = "Average Google Trends Interest\nMonth Prior to Election", y = "Vote Share", color = "Party", linetype = NULL) +
+  theme_minimal() +
+  theme(axis.text = element_text(color = "black"),
+        plot.title = element_text(face = "bold", hjust = 0.5))
+
+# merged_data_long %>%
+#   summarise(r = cor(interest_avg, candidate_vote, use = "complete.obs"))
+```
+
+The series of regressions also yielded weak but positive results. When using just average online interest as the predictor of vote share, online interest was significant at the 0.1 level, with a coefficient of 0.122. This means that for every additional point in Google Trends interest, a candidate can expect to receive .122 more percentage poins of the vote. The adjusted R-squared was under .05, further showing that this variable alone does not explain much of the election results.
+
+The next regression added if the candidate was in the party of the incumbent of that seat, if the candidate was the incumbent candidate, and how much of the vote the candidate\'s party received in the state\'s 2024 presidential election. The 2024 election results were significant at the 0.05 level, and online interest became more significant in this model, now at the .01 level, with a slightly larger coefficient.
+
+The final regression added socioeconomic data about the states: percent of the population living in poverty, percent of the population over 65-years-old, and percent of the population with at least a bachelor\'s degree. None of these variables were significant in the model, and did not largely change the results for the other variables.
+
+```{r}
+model_1 <- lm(candidate_vote ~ interest_avg, data = merged_data_long)
+
+model_2 <- lm(candidate_vote ~ interest_avg + incumbent_party + incumbent_candidate + pres_2024_vote, data = merged_data_long)
+
+model_3 <- lm(candidate_vote ~ interest_avg + incumbent_party + incumbent_candidate + pres_2024_vote + pct_poverty + pct_over_65 + pct_bachelors_plus, data = merged_data_long)
+
+modelsummary(
+  list("Model 1" = model_1, "Model 2" = model_2, "Model 3" = model_3),
+  stars = c("^" = 0.1, "*" = 0.05, "**" = 0.01),
+  statistic = NULL,
+  gof_map = c("adj.r.squared"),
+  coef_rename = c(
+    "(Intercept)" = "Intercept",
+    "interest_avg" = "Avg Google Trends Interest",
+    "incumbent_party" = "Incumbent Party",
+    "incumbent_candidate" = "Incumbent Candidate",
+    "pres_2024_vote" = "Party 2024 Presidential Vote",
+    "pct_poverty" = "Percent in Poverty",
+    "pct_over_65" = "Percent Over 65",
+    "pct_bachelors_plus" = "Percent w/ BA"
+  ),
+  title = "Linear Models Predicting Candidate Vote"
+)
+```
+
+The principal component analysis was run on the six continuous predictors: average Google Trends interest, maximum Google Trends interest, the party's 2024 presidential vote share, the percent of the population in poverty, the percent over 65-years-old, and the percent with at least a bachelor's degree. A scree plot showed that each additional component explained less of the variation than the one before it, and the curve flattened out after the fourth component. The first four components together explained 89% of the variation in the original variables, so these four were kept and the last two were dropped to avoid overfitting.
+
+Looking at which variables influenced each component helps explain what it represents. The first component was mostly influenced by education and poverty, with the percent with a bachelor's degree having a positive loading and the percent in poverty having a negative loading. The second component was strongly influenced by online interest, with both average and maximum Google Trends interest loading heavily in the same direction. The third component was influenced by the percent over 65 and the 2024 presidential vote, and the fourth was influenced by the percent over 65 in the opposite direction of the 2024 presidential vote. Online interest did not blend with the socioeconomic or partisan variables in any of the components. It formed its own component, which suggests that interest in a candidate captures something that is not already explained by the other variables.
+
+The four principal components were then used in a regression to predict each candidate's vote share, along with the candidate's party, whether they were in the incumbent party, and whether they were the incumbent candidate (binary variables that could not be included in the components). The predicted vote shares were compared to the actual vote shares in the final plot. The points fall fairly close to the line where predicted and actual vote share are equal, and many of the predictions were very close to the actual result. However, some candidates were still predicted several percentage points away from their actual vote share, particularly some of the candidates with the lowest vote shares.
+
+```{r}
+model_data <- merged_data_long %>%
+  drop_na(candidate_vote, pct_poverty, pct_over_65, pct_bachelors_plus, interest_avg, interest_max, pres_2024_vote, party, incumbent_party, incumbent_candidate)
+
+pca_fit <- model_data %>%
+  select(pct_poverty, pct_over_65, pct_bachelors_plus, interest_avg, interest_max, pres_2024_vote) %>%
+  prcomp(center = TRUE, scale. = TRUE)
+
+summary(pca_fit)
+
+variance_explained <- tibble(
+  pc = seq_along(pca_fit$sdev),
+  variance = pca_fit$sdev^2,
+  prop_variance = variance / sum(variance),
+  cum_variance = cumsum(prop_variance)
+)
+
+print(variance_explained)
+
+pca_loadings <- pca_fit$rotation %>%
+  as_tibble(rownames = "variable")
+```
+
+```{r}
+variance_explained %>%
+  pivot_longer(c(prop_variance, cum_variance), names_to = "type", values_to = "value") %>%
+  mutate(type = recode(type, prop_variance = "Individual", cum_variance = "Cumulative")) %>%
+  ggplot(aes(x = pc, y = value)) +
+  geom_col(data = . %>% filter(type == "Individual"), aes(fill = type), alpha = 0.7) +
+  geom_line(data = . %>% filter(type == "Cumulative"), aes(color = type, linetype = type)) +
+  geom_point(data = . %>% filter(type == "Cumulative"), aes(color = type), size = 2) +
+  scale_fill_manual(values = c("Individual" = "steelblue")) +
+  scale_color_manual(values = c("Cumulative" = "firebrick")) +
+  scale_linetype_manual(values = c("Cumulative" = "dashed")) +
+  scale_x_continuous(breaks = variance_explained$pc) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1)) +
+  labs(title = "Variance Explained by Principal Component", x = "Principal Component", y = "Proportion of Variance Explained", fill = NULL, color = NULL, linetype = NULL) +
+  theme_minimal() +
+  theme(legend.position = "right", plot.title = element_text(face = "bold", hjust = 0.5))
+```
+
+```{r}
+n_components <- 4
+
+pc_data <- model_data %>%
+  select(candidate_vote, party, incumbent_party, incumbent_candidate) %>%
+  bind_cols(as_tibble(pca_fit$x[, 1:n_components]))
+
+pc_model <- lm(candidate_vote ~ ., data = pc_data)
+
+summary(pc_model)
+
+model_data <- model_data %>%
+  mutate(predicted_vote = predict(pc_model, newdata = pc_data))
+```
+
+```{r}
+pca_loadings %>%
+  pivot_longer(cols = PC1:PC4, names_to = "PC", values_to = "loading") %>%
+  filter(abs(loading) >= .5) %>%
+  ggplot(aes(x = PC, y = loading, fill = variable)) +
+  geom_col(position = position_dodge(width = 0.6), width = 0.5) +
+  scale_x_discrete(expand = expansion(add = 1)) +
+  scale_fill_discrete(labels = c(
+    "interest_avg" = "Avg Google Trends Interest",
+    "interest_max" = "Max Google Trends Interest",
+    "incumbent_party" = "Incumbent Party",
+    "incumbent_candidate" = "Incumbent Candidate",
+    "pres_2024_vote" = "Party 2024 Presidential Vote",
+    "pct_poverty" = "% Poverty",
+    "pct_over_65" = "% Over 65",
+    "pct_bachelors_plus" = "% Bachelor's+"
+  )) +
+  labs(
+    title = "Influential PCA Loadings by Principal Component",
+    x = "Principal Component",
+    y = "Loading",
+    fill = "Variable"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+```
+
+```{r}
+ggplot(data=model_data, aes(x = predicted_vote, y = candidate_vote, color = party)) +
+  geom_abline(slope = 1, intercept = 0, color = "black", linewidth = 0.3) +
+  geom_point() +
+  scale_color_manual(values = c("Democrat" = "blue", "Republican" = "red")) +
+  labs(title = "PCA Vote Share Predictions",
+       x = "PCA Predicted Vote Share", 
+       y = "Actual Vote Share", color = "Party") +
+  theme_minimal()+
+  theme(axis.text=element_text(color="black"),
+        plot.title = element_text(face = "bold", hjust = 0.5))
+```
+
+# Discussion
+
+## Implications
+
+These results suggest that online search interest in Senate candidates does carry some information about how well they do in the election, but it is not a strong predictor on its own. Average interest explained very little of the variation in vote share by itself, and the correlation between the two was weak. Interest became a stronger predictor only after controlling for incumbency and how the candidate's party did in the state's 2024 presidential election.
+
+This all points to online interest adding something beyond these election fundamentals instead of just repeating them. The PCA pointed to the same conclusion, since interest formed its own component instead of blending with the demographic or partisan variables. The predictions from the PCA were often close to the actual results, which shows that interest can be a useful piece of a larger model. It is likely best to use online search interest in addition to polling data and other fundamental information about the election instead of using it as the only variable to predict election outcomes.
+
+## Limitations
+
+The largest limitation of this analysis is that only one Senate election cycle was used in the data. Including or doing out-of-sample testing on other Senate election cycles or for other offices such as president, representative, and governor could have revealed more information, or made these conclusions more robust.
+
+Another limitation was that the Google Trends data just returned a number between 0 and 100 in a relative index. More granular data, such as the number of searches by day or hour, could have been more useful. Other methods of measuring online interest could be explored in future research on this topic.
+
+## Reproducibility
+
+This report can be generated by visiting the GitHub repository at https://github.com/jwestreich/surv727_finalproject
